@@ -18,7 +18,8 @@ import {
 import { listArchived, addArchived, removeArchived, trackSession, untrackSession, listTracked } from './archived.js';
 import { initTelegram, sendApprovalRequest, sendNotification } from './telegram.js';
 import { getProvider } from './providers.js';
-import { readJsonlConversation, readJsonlHistory } from './jsonl.js';
+import { readJsonlConversation, readJsonlHistory, jsonlStamp } from './jsonl.js';
+import { pushPublicKey, pushDeviceSessions, pushToggle, pushedSessions, sendPush } from './push.js';
 import { ttsAvailable, registerTts, streamTts } from './tts.js';
 import { getSettings, saveSection, saveCustom, deleteCustom, saveAiProvider, deleteAiProvider, testTelegram, testEmail, startClaudeLogin, getClaudeStatus, startCodexLogin, getCodexOAuthStatus, readEnvFile } from './settings.js';
 
@@ -58,6 +59,8 @@ function serveIndex(req, res) {
   res.set('Cache-Control', 'no-cache').type('html').send(html);
 }
 app.get(['/', '/index.html'], serveIndex);
+// Service worker must never be served stale (it handles push notifications)
+app.get('/sw.js', (req, res) => res.set('Cache-Control', 'no-store').sendFile(join(PUBLIC_DIR, 'sw.js')));
 app.use(express.static(PUBLIC_DIR));
 
 // Auth middleware for API routes
@@ -70,6 +73,20 @@ app.use('/api', (req, res, next) => {
 // REST API
 
 // Text-to-speech: register text, then stream MP3 from GET (usable as <audio src>)
+// Client-side failures the user can't easily report (e.g. uploads on a tablet)
+app.post('/api/client-log', (req, res) => {
+  console.log('[client]', JSON.stringify(req.body || {}).slice(0, 2000));
+  res.json({ ok: true });
+});
+
+app.get('/api/push/key', (req, res) => res.json({ publicKey: pushPublicKey() }));
+app.post('/api/push/device', (req, res) => res.json({ sessions: pushDeviceSessions(req.body?.endpoint) }));
+app.post('/api/push/toggle', (req, res) => {
+  const { subscription, session, on } = req.body || {};
+  if (!subscription?.endpoint || !subscription?.keys || !session) return res.status(400).json({ error: 'subscription and session required' });
+  res.json({ sessions: pushToggle(subscription, session, !!on) });
+});
+
 app.post('/api/tts', (req, res) => {
   if (!ttsAvailable()) return res.status(503).json({ error: 'tts not installed' });
   const { text, lang } = req.body || {};
@@ -267,6 +284,10 @@ app.get('/api/file', (req, res) => {
   const resolved = resolve(filePath.replace(/^~/, home));
   if (!resolved.startsWith(home + '/')) return res.status(403).json({ error: 'access denied' });
   if (!existsSync(resolved)) return res.status(404).json({ error: 'not found' });
+  // ?inline=1 for raster images shown in chat (never SVG/HTML: same-origin script)
+  if (req.query.inline && /\.(png|jpe?g|gif|webp)$/i.test(resolved)) {
+    return res.set('Cache-Control', 'private, max-age=600').sendFile(resolved, { dotfiles: 'allow' });
+  }
   res.download(resolved, basename(resolved));
 });
 
@@ -380,6 +401,10 @@ wss.on('connection', (ws, req) => {
       if (msg.type === 'subscribe_output') {
         ws._watchSession = msg.session;
       }
+      if (msg.type === 'presence') {
+        ws._viewing = msg.session || null;
+        ws._visible = !!msg.visible;
+      }
     } catch {}
   });
 
@@ -455,7 +480,36 @@ function checkDialog(session, output) {
   const q = (meta?.dialog || '').replace(/[*_`\[\]]/g, '');
   console.log(`[dialog] ${session.name} waiting: ${q}`);
   sendNotification(`🔴 Session *${session.name}* is waiting on a dialog: "${q}" — open the app to answer`).catch(() => {});
+  if (!isBeingViewed(session.name)) sendPush(session.name, `🔴 ${session.name}`, `Waiting on a dialog: ${q}`).catch(() => {});
 }
+
+// True when a browser has this session open and on screen (client sends 'presence').
+function isBeingViewed(name) {
+  return [...clients].some(c => c.readyState === 1 && c._visible && c._viewing === name);
+}
+
+// Push when a Claude reply finishes: the transcript's last message is an
+// assistant end_turn we haven't seen. Only sessions some device subscribed to;
+// the transcript is re-read only when its mtime changes.
+const replyState = new Map(); // name → { stamp, lastTs }
+setInterval(() => {
+  const wanted = pushedSessions();
+  if (!wanted.size) return;
+  for (const session of listSessions()) {
+    if (session.provider !== 'claude' || !wanted.has(session.name)) continue;
+    const workdir = resolveWorkdir(session);
+    const stamp = jsonlStamp(workdir);
+    const st = replyState.get(session.name);
+    if (!stamp || st?.stamp === stamp) continue;
+    const j = readJsonlConversation(workdir, { tail: 1 });
+    const last = j?.conv.at(-1);
+    const ts = j?.status === 'waiting' && last?.role === 'assistant' ? last.ts : null;
+    replyState.set(session.name, { stamp, lastTs: ts ?? st?.lastTs ?? null });
+    if (!st || !ts || ts === st.lastTs || isBeingViewed(session.name)) continue;
+    const body = last.text.replace(/```[\s\S]*?```/g, '[code]').replace(/[*_`#>|]/g, '').replace(/\s+/g, ' ').trim();
+    sendPush(session.name, session.name, body.length > 180 ? body.slice(0, 177) + '…' : body).catch(() => {});
+  }
+}, 5000);
 
 // Auto-continue after "Connection lost mid-response" (Anthropic-side stream
 // cut). Acts only when the error is seen on two checks ≥20s apart, so the user

@@ -4,3 +4,4 @@ node_modules/
 server/archived.json
 server/tracked.json
 server/archived.json.bak
+server/push.json

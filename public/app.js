@@ -18,10 +18,21 @@
     session: document.getElementById('session-screen'),
   };
 
+  let _screen = 'login';
   function showScreen(name) {
     Object.values(screens).forEach(s => { if (s) s.classList.add('hidden'); });
     if (screens[name]) screens[name].classList.remove('hidden');
+    _screen = name;
+    sendPresence();
   }
+
+  // Tells the server which session is on screen, so it skips push
+  // notifications for a reply you're already looking at.
+  function sendPresence() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: 'presence', session: _screen === 'session' ? currentSession : null, visible: document.visibilityState === 'visible' }));
+  }
+  document.addEventListener('visibilitychange', sendPresence);
 
   // --- Auth ---
   document.getElementById('login-btn').addEventListener('click', tryLogin);
@@ -84,6 +95,7 @@
     if (msg.type === 'connected') {
       const el = document.getElementById('server-version');
       if (el) el.textContent = `v20261017-1 · srv${msg.version || '?'}`;
+      sendPresence();
       // Re-subscribe after reconnect so output resumes without re-entering the session
       if (currentSession) {
         ws.send(JSON.stringify({ type: 'subscribe_output', session: currentSession }));
@@ -263,6 +275,7 @@
     lastJsonlData = null;
     showScreen('session');
     setViewMode('jsonl');
+    updatePushBtn();
 
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'subscribe_output', session: name }));
@@ -339,7 +352,7 @@
     el.innerHTML = conversation.map((entry, i) => {
       const ts = entry.ts ? `<span class="bubble-time">${formatMsgTime(entry.ts)}</span>` : '';
       if (entry.role === 'user') {
-        return `<div class="bubble user"><div class="bubble-text">${escNl(entry.text)}${ts}</div></div>`;
+        return `<div class="bubble user"><div class="bubble-text">${userText(entry.text)}${ts}</div></div>`;
       }
       return `<div class="bubble ai"><div class="bubble-text">${renderMarkdown(entry.text)}${ts}</div><button class="tts-btn" data-idx="${i}" data-view="chat">🔊</button></div>`;
     }).join('');
@@ -384,8 +397,87 @@
         return `<p>${lines.map(inlineMarkdown).join('<br>')}</p>`;
       }).join('');
     }).join('');
-    return html;
+    return html + imageStrip(text);
   }
+
+  // Thumbnails for images a message mentions: absolute/~ paths under home
+  // (uploads, screenshots Claude saved) and /api/file?path= links. Tap = full size.
+  const IMG_PATH_RE = /(?:\/api\/file\?path=)?((?:\/home\/[^\s\/]+|~)\/[^\s<>"'`()\[\]]+?\.(?:png|jpe?g|gif|webp))(?=$|[\s<>"'`()\[\],;:!?]|\.(?:\s|$))/gi;
+  function imageStrip(text) {
+    const paths = [...new Set([...String(text).matchAll(IMG_PATH_RE)].map(m => decodeURIComponent(m[1])))];
+    if (!paths.length) return '';
+    return '<div class="img-strip">' + paths.slice(0, 6).map(p => {
+      const url = `/api/file?path=${encodeURIComponent(p)}&inline=1&token=${encodeURIComponent(token)}`;
+      return `<a href="${url}" target="_blank" rel="noopener" class="img-thumb"><img src="${url}" alt="${esc(p.split('/').pop())}" loading="lazy" onerror="this.parentNode.remove()"></a>`;
+    }).join('') + '</div>';
+  }
+
+  function userText(text) {
+    return escNl(text) + imageStrip(text);
+  }
+
+  // --- Image viewer: tap a thumbnail → full-screen overlay with prev/next
+  // over all thumbnails in the current view. Back button / Esc / backdrop close;
+  // swipe or arrow keys step.
+  const lb = document.createElement('div');
+  lb.id = 'lightbox';
+  lb.className = 'hidden';
+  lb.innerHTML = '<img class="lb-img" alt=""><button class="lb-btn lb-prev" aria-label="Previous">‹</button><button class="lb-btn lb-next" aria-label="Next">›</button><button class="lb-btn lb-close" aria-label="Close">✕</button><div class="lb-bar"><span class="lb-name"></span><span class="lb-count"></span><a class="lb-dl" title="Download" download>↓</a></div>';
+  document.body.appendChild(lb);
+  const lbImg = lb.querySelector('.lb-img');
+  let _lbList = [], _lbIdx = 0, _lbOpen = false;
+
+  function lbShow(i) {
+    _lbIdx = (i + _lbList.length) % _lbList.length;
+    const url = _lbList[_lbIdx];
+    lbImg.src = url;
+    const path = new URL(url, location.href).searchParams.get('path') || '';
+    lb.querySelector('.lb-name').textContent = path.split('/').pop();
+    lb.querySelector('.lb-count').textContent = _lbList.length > 1 ? `${_lbIdx + 1} / ${_lbList.length}` : '';
+    lb.querySelector('.lb-dl').href = url.replace('&inline=1', '');
+    lb.classList.toggle('single', _lbList.length < 2);
+  }
+  function lbOpen(thumb) {
+    const view = thumb.closest('#output-container') || document;
+    // Unique URLs in page order (the same image can be mentioned twice)
+    _lbList = [...new Set([...view.querySelectorAll('.img-thumb')].map(a => a.getAttribute('href')))];
+    _lbOpen = true;
+    lb.classList.remove('hidden');
+    history.pushState({ ...(history.state || {}), lightbox: true }, '');
+    lbShow(Math.max(0, _lbList.indexOf(thumb.getAttribute('href'))));
+  }
+  function lbClose(fromPop) {
+    if (!_lbOpen) return;
+    _lbOpen = false;
+    lb.classList.add('hidden');
+    lbImg.removeAttribute('src');
+    if (!fromPop) history.back();
+  }
+  document.addEventListener('click', e => {
+    const thumb = e.target.closest('.img-thumb');
+    if (!thumb) return;
+    e.preventDefault();
+    lbOpen(thumb);
+  });
+  lb.addEventListener('click', e => {
+    if (e.target.closest('.lb-prev')) lbShow(_lbIdx - 1);
+    else if (e.target.closest('.lb-next')) lbShow(_lbIdx + 1);
+    else if (e.target.closest('.lb-close') || e.target === lb) lbClose();
+  });
+  document.addEventListener('keydown', e => {
+    if (!_lbOpen) return;
+    if (e.key === 'Escape') lbClose();
+    else if (e.key === 'ArrowLeft') lbShow(_lbIdx - 1);
+    else if (e.key === 'ArrowRight') lbShow(_lbIdx + 1);
+  });
+  let _lbTouchX = null;
+  lb.addEventListener('touchstart', e => { _lbTouchX = e.touches.length === 1 ? e.touches[0].clientX : null; }, { passive: true });
+  lb.addEventListener('touchend', e => {
+    if (_lbTouchX === null || _lbList.length < 2) return;
+    const dx = e.changedTouches[0].clientX - _lbTouchX;
+    _lbTouchX = null;
+    if (Math.abs(dx) > 50) lbShow(_lbIdx + (dx < 0 ? 1 : -1));
+  });
 
   function inlineMarkdown(text) {
     const fileLinkRe = /\[([^\]]+)\]\(\/api\/file\?path=([^)]+)\)/g;
@@ -404,11 +496,22 @@
         const href = `/api/file?path=${encodeURIComponent(seg.path)}&token=${encodeURIComponent(token)}`;
         return `<a href="${href}" class="file-card" download="${esc(seg.name)}">${icon} <span class="file-card-name">${esc(seg.name)}</span><span class="file-card-dl">↓</span></a>`;
       }
-      return esc(seg.v)
+      return linkify(esc(seg.v)
         .replace(/`([^`\n]+)`/g, '<code>$1</code>')
         .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
-        .replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
+        .replace(/\*([^*\n]+)\*/g, '<em>$1</em>'));
     }).join('');
+  }
+
+  // Turns [label](https://…) and bare http(s) URLs in already-escaped HTML into
+  // links that open in a new tab. Trailing punctuation stays outside the link.
+  function linkify(html) {
+    return html.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)"<]+)\)|\bhttps?:\/\/[^\s"'`<]+/g, (m, label, url) => {
+      if (label) return `<a class="md-link" href="${url}" target="_blank" rel="noopener">${label}</a>`;
+      const trail = m.match(/(?:[.,;:!?)\]]|&gt;)+$/)?.[0] || '';
+      const u = m.slice(0, m.length - trail.length);
+      return `<a class="md-link" href="${u}" target="_blank" rel="noopener">${u}</a>${trail}`;
+    });
   }
 
   // --- Terminal view ---
@@ -485,7 +588,7 @@
     const sections = conversation.map(entry => {
       const ts = entry.ts ? `<span class="md-ts">${formatMsgTime(entry.ts)}</span>` : '';
       if (entry.role === 'user') {
-        return `<div class="md-user">${escNl(entry.text)}${ts}</div>`;
+        return `<div class="md-user">${userText(entry.text)}${ts}</div>`;
       }
       const text = aiBlocks[aiIdx] || entry.text;
       aiIdx++;
@@ -603,7 +706,7 @@
     const bubbles = fullConv.map((entry, i) => {
       const ts = entry.ts ? `<span class="bubble-time">${formatMsgTime(entry.ts)}</span>` : '';
       if (entry.role === 'user') {
-        return `<div class="bubble user"><div class="bubble-text">${escNl(entry.text)}${ts}</div></div>`;
+        return `<div class="bubble user"><div class="bubble-text">${userText(entry.text)}${ts}</div></div>`;
       }
       const toolsHtml = entry.tools?.length
         ? `<div class="jsonl-tools">${entry.tools.map(t => `<span class="jsonl-tool">${esc(t.name)}</span>`).join('')}</div>`
@@ -813,16 +916,60 @@
     uploadInput.click();
   });
 
-  uploadInput.addEventListener('change', async () => {
+  uploadInput.addEventListener('change', () => {
     const files = [...uploadInput.files];
-    if (!files.length) return;
     uploadInput.value = '';
+    uploadFiles(files);
+  });
 
+  // Paste (screenshot / copied file) into the message box uploads it like 📎
+  document.getElementById('input-text').addEventListener('paste', e => {
+    const files = [...(e.clipboardData?.files || [])];
+    if (!files.length || !currentSession) return;
+    e.preventDefault();
+    uploadFiles(files);
+  });
+
+  // Drag & drop onto the session screen (desktop)
+  const sessionScreen = document.getElementById('session-screen');
+  sessionScreen.addEventListener('dragover', e => {
+    if ([...e.dataTransfer.types].includes('Files')) e.preventDefault();
+  });
+  sessionScreen.addEventListener('drop', e => {
+    const files = [...(e.dataTransfer?.files || [])];
+    if (!files.length || !currentSession) return;
+    e.preventDefault();
+    uploadFiles(files);
+  });
+
+  // Clipboard images arrive as "image.png" — give each a unique name so a
+  // second paste doesn't overwrite the first in uploads/.
+  function uniqueUploadName(file, i) {
+    if (file.name && !/^image\.\w+$/i.test(file.name)) return file;
+    const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '_').slice(0, 15);
+    return new File([file], `paste_${stamp}${i ? '_' + i : ''}.${ext}`, { type: file.type });
+  }
+
+  async function uploadFiles(files) {
+    if (!files.length || !currentSession) return;
+    files = files.map(uniqueUploadName);
     const paths = [];
     const errors = [];
     for (const file of files) {
+      const mb = (file.size / 1048576).toFixed(1);
+      if (file.size > 50 * 1048576) { errors.push(`${file.name}: ${mb} MB — over the 50 MB limit`); continue; }
+      // Read the file before sending: on Android, cloud-only files (Drive,
+      // Photos not on the device) fail here, and fetch would only say "network error".
+      let bytes;
+      try {
+        bytes = await file.arrayBuffer();
+      } catch (err) {
+        errors.push(`${file.name}: the phone couldn't read the file (${err.name}). If it's in Google Drive/Photos, download it to the device first.`);
+        continue;
+      }
       const form = new FormData();
-      form.append('file', file);
+      form.append('file', new Blob([bytes], { type: file.type }), file.name);
       try {
         const res = await fetch(`/api/sessions/${currentSession}/upload`, {
           method: 'POST',
@@ -837,11 +984,12 @@
           errors.push(`${file.name}: ${data.error || res.status}`);
         }
       } catch (err) {
-        errors.push(`${file.name}: network error`);
+        errors.push(`${file.name} (${mb} MB): network error — ${err.message}`);
       }
     }
 
     if (errors.length) {
+      api('POST', '/api/client-log', { kind: 'upload', errors, ua: navigator.userAgent, files: files.map(f => ({ name: f.name, size: f.size, type: f.type })) });
       alert('Upload failed:\n' + errors.join('\n'));
     }
 
@@ -851,7 +999,7 @@
     input.style.height = 'auto';
     input.style.height = input.scrollHeight + 'px';
     input.focus();
-  });
+  }
 
   // --- Session action sheet (archive / kill / delete-archived) ---
   const killSheet = document.getElementById('kill-sheet');
@@ -959,6 +1107,7 @@
   });
 
   window.addEventListener('popstate', (e) => {
+    if (_lbOpen) { lbClose(true); return; } // back button closes the image viewer
     ttsStop();
     if (e.state?.screen === 'settings') {
       showScreen('settings');
@@ -1118,9 +1267,20 @@
       .trim();
   }
 
+  // Count common words of each language (plus words with å/ä/ö) instead of
+  // reacting to a single hit — "men", "var", "de" etc. also occur in English/code.
+  const TTS_SV_WORDS = new Set('och att som det är på för med av ett vi du jag har inte den till kan eller när vad hur mer också bara redan efter innan sedan detta dessa nu här där sig ska skulle finns från eller måste vill kommer blir även alla mycket utan vid hade dig mig någon något inga ingen'.split(' '));
+  const TTS_EN_WORDS = new Set('the and to of is in that it for on with as are this be was have not you at by from or but can will if what when how there their they which would should all an do does also just more been has into only than then these those your we our'.split(' '));
   function ttsDetectLang(text) {
-    const sv = /\b(och|att|som|det|är|på|för|med|av|en|ett|vi|du|jag|har|inte|var|den|till|om|kan|han|hon|de|men|eller|när|vad|hur|mer|också|bara|redan|efter|innan|sedan|detta|dessa)\b/i;
-    return sv.test(text) ? 'sv-SE' : 'en-US';
+    const words = text
+      .replace(/```[\s\S]*?```|`[^`]*`|https?:\/\/\S+|\S*[\/\\]\S*/g, ' ') // skip code, URLs, paths
+      .toLowerCase().match(/\p{L}+/gu) || [];
+    let sv = 0, en = 0;
+    for (const w of words) {
+      if (TTS_SV_WORDS.has(w) || /[åäö]/.test(w)) sv++;
+      else if (TTS_EN_WORDS.has(w)) en++;
+    }
+    return sv > en ? 'sv-SE' : 'en-US';
   }
 
   function ttsChunks(text) {
@@ -1223,15 +1383,83 @@
     return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
   function escNl(str) {
-    return esc(str).replace(/\n/g, '<br>').replace(/\\n/g, '<br>');
+    return linkify(esc(str).replace(/\n/g, '<br>').replace(/\\n/g, '<br>'));
   }
 
   // --- Init ---
+  // --- Push notifications (🔔 in the session header, per session and device) ---
+  const pushBtn = document.getElementById('push-btn');
+  const pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+  let _pushSessions = [];
+
+  function updatePushBtn() {
+    const on = pushSupported && _pushSessions.includes(currentSession) && Notification.permission === 'granted';
+    pushBtn.textContent = on ? '🔔' : '🔕';
+    pushBtn.title = on ? 'Notifications on — tap to turn off' : 'Notify me when Claude replies';
+  }
+
+  function b64urlToBytes(b64) {
+    const s = atob((b64 + '='.repeat((4 - b64.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/'));
+    return Uint8Array.from(s, c => c.charCodeAt(0));
+  }
+
+  async function pushSubscription(create) {
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub && create) {
+      const key = (await api('GET', '/api/push/key'))?.publicKey;
+      if (!key) throw new Error('push is not set up on the server');
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64urlToBytes(key) });
+    }
+    return sub;
+  }
+
+  async function loadPushState() {
+    if (!pushSupported) { pushBtn.classList.add('hidden'); return; }
+    try {
+      const sub = await pushSubscription(false);
+      _pushSessions = sub ? (await api('POST', '/api/push/device', { endpoint: sub.endpoint }))?.sessions || [] : [];
+    } catch {}
+    updatePushBtn();
+  }
+
+  pushBtn.addEventListener('click', async () => {
+    if (!currentSession) return;
+    try {
+      if (Notification.permission !== 'granted') {
+        const perm = await Notification.requestPermission();
+        if (perm === 'default') { alert('Tap the bell again and choose Allow.'); return; }
+        if (perm !== 'granted') {
+          alert('Notifications are blocked. Check: Android Settings → Apps → Chrome → Notifications (on), and Chrome → Settings → Site settings → Notifications ("Sites can ask" on, this site not blocked).');
+          return;
+        }
+      }
+      const sub = await pushSubscription(true);
+      const on = !_pushSessions.includes(currentSession);
+      const res = await api('POST', '/api/push/toggle', { subscription: sub.toJSON(), session: currentSession, on });
+      if (res?.sessions) _pushSessions = res.sessions;
+    } catch (err) {
+      alert('Could not turn on notifications: ' + err.message);
+    }
+    updatePushBtn();
+  });
+
+  // Notification tapped while the app is open (sw.js posts this)
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', e => {
+      if (e.data?.type === 'open-session' && e.data.session && e.data.session !== currentSession) openSession(e.data.session);
+    });
+  }
+
   function initApp() {
-    history.replaceState({ screen: 'main' }, '');
+    // Notification tapped with the app closed: sw.js opens /?session=<name>
+    const fromPush = new URLSearchParams(location.search).get('session');
+    history.replaceState({ screen: 'main' }, '', '/');
     showScreen('main');
     refreshSessions();
     connectWS();
+    loadPushState();
+    if (fromPush) openSession(fromPush);
   }
 
   if (token) {

@@ -778,3 +778,26 @@ a.file-card:hover { background: var(--border); }
 .custom-name { font-family: ui-monospace, monospace; font-size: .82rem; flex: 1; }
 .custom-val { font-size: .75rem; color: var(--muted); font-family: ui-monospace, monospace; }
 .sc-custom-add { display: flex; flex-direction: column; gap: .5rem; margin-top: .25rem; }
+
+/* Links in chat / native / markdown views */
+a.md-link { color: var(--accent); text-decoration: underline; overflow-wrap: anywhere; }
+.bubble.user a.md-link { color: inherit; }
+
+/* Inline image thumbnails (uploads, screenshots, /api/file image links) */
+.img-strip { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .4rem; }
+.img-thumb { display: block; line-height: 0; }
+.img-thumb img { max-width: min(100%, 260px); max-height: 220px; border-radius: 8px; border: 1px solid var(--border); object-fit: contain; background: var(--surface-2, transparent); }
+
+/* Image viewer overlay */
+#lightbox { position: fixed; inset: 0; z-index: 1000; background: rgba(0,0,0,.95); display: flex; align-items: center; justify-content: center; touch-action: pinch-zoom; }
+#lightbox.hidden { display: none; }
+#lightbox .lb-img { max-width: 100vw; max-height: calc(100dvh - 3.5rem); object-fit: contain; user-select: none; }
+#lightbox .lb-btn { position: absolute; background: rgba(255,255,255,.12); color: #fff; border: none; border-radius: 50%; width: 2.75rem; height: 2.75rem; font-size: 1.6rem; line-height: 1; cursor: pointer; }
+#lightbox .lb-btn:active { background: rgba(255,255,255,.3); }
+#lightbox .lb-prev { left: .5rem; top: 50%; transform: translateY(-50%); }
+#lightbox .lb-next { right: .5rem; top: 50%; transform: translateY(-50%); }
+#lightbox .lb-close { right: .75rem; top: calc(.75rem + env(safe-area-inset-top)); font-size: 1.2rem; }
+#lightbox.single .lb-prev, #lightbox.single .lb-next { display: none; }
+#lightbox .lb-bar { position: absolute; left: 0; right: 0; bottom: 0; display: flex; gap: .75rem; align-items: center; padding: .6rem 1rem calc(.6rem + env(safe-area-inset-bottom)); color: #ddd; font-size: .85rem; }
+#lightbox .lb-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#lightbox .lb-dl { color: #fff; text-decoration: none; font-size: 1.2rem; padding: 0 .25rem; }

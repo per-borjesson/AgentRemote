@@ -12,6 +12,8 @@ const PIPER = join(TTS_DIR, 'piper', 'piper');
 const FFMPEG = join(TTS_DIR, 'ffmpeg');
 const VOICES = { sv: 'sv_SE-nst-medium', en: 'en_US-lessac-medium' };
 const SAMPLE_RATE = 22050; // both voices (see their .onnx.json)
+// Speaking pace: Piper's length_scale, >1 is slower (voice default 1.0)
+const LENGTH_SCALE = process.env.TTS_LENGTH_SCALE || '1.15';
 
 export function ttsAvailable() {
   return existsSync(PIPER) && existsSync(FFMPEG) && existsSync(voicePath('en'));
@@ -37,7 +39,7 @@ export function streamTts(id, res) {
   const entry = pending.get(id);
   if (!entry) return res.status(404).end();
   const voice = existsSync(voicePath(entry.lang)) ? voicePath(entry.lang) : voicePath('en');
-  const piper = spawn(PIPER, ['-m', voice, '--output-raw'], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const piper = spawn(PIPER, ['-m', voice, '--length_scale', LENGTH_SCALE, '--output-raw'], { stdio: ['pipe', 'pipe', 'ignore'] });
   const ffmpeg = spawn(FFMPEG, [
     '-hide_banner', '-loglevel', 'error',
     '-f', 's16le', '-ar', String(SAMPLE_RATE), '-ac', '1', '-i', 'pipe:0',
