@@ -1,32 +1,61 @@
-# CLAUDE.md
+# AgentRemote (codex-mobile)
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Mobile-first PWA chat UI served at **agents.industryprojects.se** (port 3002, `agentremote.service`). It bridges AI CLI sessions (Claude, Codex, Gemini) running in tmux on this VM to the browser and to a Telegram bot. Claude sessions working on this project start in `~/agents/AgentRemoteOWA/`, whose CLAUDE.md imports this file.
 
 ## Commands
 
 ```bash
-npm start                           # production (direct)
+npm start                           # run server directly
 node --watch server/index.js        # dev with auto-reload
-sudo systemctl restart agentremote  # restart systemd service (production)
+sudo systemctl restart agentremote  # restart production service (passwordless via /etc/sudoers.d/agentremote-restart)
 journalctl -u agentremote -f        # live service logs
+python3 test_owa.py                 # Playwright smoke test (needs a running server and an active session)
 ```
 
-Requires a `.env` file (see `.env.example`). The server exits on startup if `AUTH_TOKEN` is missing.
+Requires a `.env` file (see `.env.example`): auth token, Telegram credentials, PORT. The server exits on startup if `AUTH_TOKEN` is missing.
 
-The production server runs as a systemd service (`agentremote.service`). After code changes, restart it with `sudo systemctl restart agentremote`.
+## Project layout
+
+```
+/home/myuser/codex-mobile/
+  public/          Vanilla JS PWA (no build step)
+    index.html     Shell — login screen + session list + session view
+    app.js         All client-side logic
+    style.css      Styles
+    sw.js          Service worker (install, Web Push, notification taps)
+    manifest.json  PWA manifest
+  server/
+    index.js       Express + WebSocket server; 2s loop (watched sessions) + 30s loop (all)
+    sessions.js    tmux session lifecycle, output capture, dialog parsing, raw keys
+    providers.js   Per-provider config (claude/codex/gemini)
+    telegram.js    Telegram bot — commands, connect mode, approvals
+    jsonl.js       Native view: reads Claude transcript (~/.claude/projects/…/*.jsonl) — incremental: parsed once, then only appended bytes (transcripts reach 100+ MB; a full parse blocks the server for seconds — never go back to re-reading whole files)
+    archived.js    Archived sessions (archived.json) + auto-archive tracking (tracked.json)
+    settings.js    Settings page: provider auth status, .env sections
+    tts.js         Read-aloud: Piper TTS → ffmpeg → MP3 stream (tools in ~/.local/share/agentremote-tts/)
+    push.js        Web Push: VAPID keys (~/.secrets/agentremote-push.env), device subscriptions (push.json)
+  test_owa.py      Playwright smoke test
+  .env             Auth token, Telegram credentials, PORT
+```
+
+## Key design rules
+
+- No framework, no build step — vanilla JS in `public/`
+- Sessions are tmux windows; metadata is in-memory (resets on server restart, tmux survives)
+- `sendKeys` uses `-l` (literal) flag to avoid shell interpretation
+- Claude sessions auto-receive `/effort auto` 15 s after launch
+- Port is set via `PORT` env var (production: 3002)
+- tmux server runs inside `agentremote.service`'s cgroup — restarting is only safe because the unit has `KillMode=process`
 
 ## Architecture
 
-A Node.js (ESM) server that bridges AI CLI sessions (Codex, Claude, Gemini) running in tmux on the VM to a mobile-first PWA and a Telegram bot.
+### Server loops (`index.js`)
 
-```
-public/          Vanilla JS PWA (no framework, no build step)
-server/
-  index.js       Express + WebSocket server, 2s polling loop
-  sessions.js    tmux session lifecycle and output capture
-  telegram.js    Telegram bot — commands, connect mode, approvals
-  providers.js   Per-provider config: launch command, response parser, patterns
-```
+- **2s loop — watched sessions only** (some browser has the session open): capture 500 lines of the pane, parse responses/dialogs, read the Claude transcript, push `{type:'output', output, conversation, questionnaire, jsonl}` to that client. Also broadcasts `sessions_update` to everyone (the client treats 10s of silence as a dead socket).
+- **30s loop — all sessions**: approval prompts, resume detection, memory, tokens, auto-archive.
+- **5s push loop** and **4s grid-preview loop** — see Features.
+
+User messages are added to `conversations` via `addUserMessage` at input time (before the tmux key send). The client merges server conversation with any locally pending user bubbles to avoid race conditions.
 
 ### Provider layer (`providers.js`)
 
@@ -49,28 +78,13 @@ Codex responses are `•`-prefixed blocks. Claude responses are `●`-prefixed b
 
 ### Session layer (`sessions.js`)
 
-Sessions are tmux windows. Each session defaults to `~/agents/<name>` as its working directory (created automatically). Metadata (task, provider, workdir, status, pendingApproval) is in-memory only — resets on server restart, but the tmux session itself survives.
+Sessions are tmux sessions, created at 220×200 (`checkTmuxSizes()` warns on startup about smaller ones). Each defaults to `~/agents/<name>` as its working directory. Metadata (task, provider, workdir, status, pendingApproval) is in-memory only — resets on server restart, but tmux survives. `detectProvider` recovers the provider after a restart from `#{pane_current_command}`, falling back to the scrollback.
 
-`sendKeys` uses `tmux send-keys -l` (literal flag) to avoid shell interpretation, then fires `Enter` after a 300ms delay to let the TUI register the input.
+### PWA (`public/`)
 
-`checkForApprovalPrompt` uses the provider's own `approvalPatterns` against the last 5 lines of output.
+Three screens: login, session list (grid on wide screens), session detail. Token in `localStorage`. Session detail cycles through four views with the header button: chat (parsed from the pane), **native** (default; Claude transcript), markdown, terminal. Enter inserts a newline in the input; Ctrl/Cmd+Enter or Send submits. Navigation uses the History API so the Android back button works.
 
-`detectProvider` recovers the provider after a server restart (when `sessionMeta` is wiped). It checks `#{pane_current_command}` first (the actual running process — reliable regardless of session age), then falls back to grepping the last 500 lines of scrollback for the launch command.
-
-Claude sessions automatically receive `/effort normal` 15 seconds after launch (the TUI needs time to initialize before it accepts Enter as a submit).
-
-### Polling loop (`index.js`)
-
-Every 2 seconds:
-1. Calls `extractResponses` on 300 lines of `captureOutput`.
-2. `mergeResponses` accumulates raw response strings (for Telegram).
-3. `mergeConversation` noise-filters each response line-by-line and upserts into the `conversations` Map as `{role:'ai', text}` entries. Growing responses update in place (same prefix → replace).
-4. Pushes `{type:'output', output, conversation}` to subscribed WebSocket clients.
-5. Checks for approval prompts → broadcasts `approval_needed` + sends Telegram inline keyboard.
-
-User messages are added to `conversations` via `addUserMessage` at input time (before the tmux key send). The WebSocket broadcasts `user_input` so other connected clients can track the message. The client merges server conversation with any locally-pending user bubbles to avoid race conditions.
-
-### Telegram bot (`telegram.js`)
+## Telegram bot (`telegram.js`)
 
 - `/new` with no args → inline provider picker; tapping a provider stores `pendingNew.provider` and the next plain-text message is treated as the session name (no initial task).
 - `/new [provider] name` → creates session directly (provider optional, defaults to codex).
@@ -78,19 +92,7 @@ User messages are added to `conversations` via `addUserMessage` at input time (b
 - Connect mode: `connectState` holds one active session. Poll interval calls provider's `extractResponses`, filters with `noisePatterns`, tracks sent responses in a `Set`, edits in place if a response grew (partial → complete).
 - `guard(fn)` wraps all handlers — catches errors and sends them to the chat.
 
-### PWA (`public/`)
-
-Three views: login, session list, session detail. Token in `localStorage`. WebSocket auto-reconnects. New-session modal has provider dropdown and optional workdir field (no task field). Session header shows workdir. Session cards show provider icon (⚡/🟣/✨).
-
-Session detail has two view modes toggled by a ⌨/💬 button:
-- **Chat view** (default) — renders `conversation[]` as bubbles. User bubbles use `esc()` + `white-space:pre-wrap`. AI bubbles use `renderMarkdown()` (fenced code blocks, inline code, bold, paragraph breaks).
-- **Terminal view** — raw `textContent` of the tmux scrollback.
-
-`sendInput()` adds a user bubble optimistically before the API call. On WebSocket `output` messages, pending user entries not yet confirmed by the server are preserved in the merge.
-
-Auto-expanding textarea: `rows=1`, grows to `scrollHeight` on `input` event (max 8rem in CSS). Enter inserts newline; Ctrl+Enter / Send button submits.
-
-### Session resume
+## Session resume
 
 When Claude exits it prints `claude --resume <uuid>`. The polling loop calls `checkForResume(name)` which scans the last 50 lines for this pattern (via `provider.resumePattern`). On first detection it stores the UUID in `sessionMeta` (`resumeId`), sets status to `done`, and broadcasts `session_resumable`. A `knownResumable` Set prevents repeated broadcasts.
 
@@ -102,18 +104,42 @@ On WebSocket `connected` (fires on every reconnect), if a session is open the cl
 
 Navigation uses the History API so the Android back button works within the app. `openSession()` calls `history.pushState({screen:'session', name})`. The `popstate` handler navigates back to the session list. Kill and remote-kill use `history.replaceState({screen:'main'})` + direct navigation (no forward entry left for the killed session). The input bar has extra bottom padding (`1.25rem + safe-area-inset-bottom`) to keep the Send button clear of the Android gesture/button bar.
 
-### Testing
+## Features (where to look)
 
-```bash
-python3 test_owa.py   # Playwright smoke test — requires a running server and active session
+- **Auto-archive** — live Claude sessions are snapshotted to `tracked.json` (name → resume ID); one that vanishes without a kill (2 consecutive 30s checks) moves to the archive + Telegram notice
+- **Key bar** (⌘ button) — raw keys/text to tmux via `POST /api/sessions/:name/keys` (whitelisted key names)
+- **Folder-trust prompt** — auto-accepted (`acceptTrustPrompt`)
+- **Dialogs/questionnaires** — parsed from the pane bottom (`parseQuestionnaire` / `parseSelectDialog`) into tap buttons; blocked session gets a red dot in the list and one Telegram notice
+- **Read-aloud (🔊)** — server-generated MP3 (Piper, en_US-lessac / sv_SE-nst voices) in an `<audio>` element, so it keeps playing with the screen off; falls back to browser speech if TTS is unavailable
+- **Push notifications (🔔 / 🔕 in the session header)** — per device and session; the server checks subscribed Claude transcripts every 5s and pushes when the last message is a new assistant `end_turn` (also on dialogs). Skipped while a browser has that session open and visible (`presence` WS message). `sw.js` shows the notification; tapping opens `/?session=<name>`
+- **Images & uploads** — 📎, paste (clipboard screenshot/file) or drag-and-drop upload to `<workdir>/uploads/` (pasted `image.png` renamed `paste_<timestamp>`); image paths under home and `/api/file` image links in any message get thumbnails (`imageStrip`), served via `/api/file?inline=1` (raster only); tapping opens the in-page viewer (`#lightbox`: prev/next over the view's thumbnails, swipe, back button closes)
+- **Grid view (laptop, ≥900px; ▦/☰ toggle, remembered per browser)** — every session as a card: latest message (last ~8 lines), status badge, reply box. Server sends `previews` every 4s only while a browser reports `grid: true` in its `presence` message; Claude previews come from the last 256 KB of the transcript (`readJsonlPreview`, nothing cached), others from the tmux pane. Cards are patched in place, not re-rendered, so a half-typed reply survives updates
+- **Cache-busting** — `/` rewrites `?v=` on js/css to file mtime (Cloudflare caches static files 4h)
+- **WebSocket** — one socket per client; server drops frames to lagging clients (>512KB buffered) so stale frames can't overwrite the UI
+
+## Sharing files with the user
+
+To send a file to the user in OWA, write a markdown link in this exact format:
+
+```
+[filename.ext](/api/file?path=/absolute/path/to/filename.ext)
 ```
 
-Covers: login, session open, chat/terminal toggle, optimistic user bubble, AI response bubble.
+OWA detects this pattern and renders it as a download card (icon + filename + ↓ button).
+The server validates the path is within `$HOME` before serving it.
 
-### tmux size
+Example:
+```
+[moms_Q2_2026.xml](/api/file?path=/home/myuser/agents/DooerBot/uploads/moms_Q2_2026.xml)
+```
 
-New sessions are created at 220×50. The server calls `checkTmuxSizes()` on startup and warns if any existing session is smaller. Add `set -g history-limit 10000` to `~/.tmux.conf` to prevent scrollback truncation.
-
-### Auth
+## Auth
 
 `/api/*` requires `x-token` header or `?token=` query param. WebSocket requires `?token=` in URL. Telegram rejects any `chat_id` not matching `TELEGRAM_CHAT_ID`.
+
+## Operations
+
+_Verbatim from `~/agents/Systemadmin/knowledge_base.md`, which is now a high-level index._
+
+- **AgentRemote / Codex Mobile** (``/home/myuser/codex-mobile/``): Bridge API for remote AI agent sessions (Claude, Codex, Gemini). Runs on port 3002 via `agentremote.service`. Working dir for sessions: `~/agents/AgentRemoteOWA/`. **Restart safety (2026-11-03):** the tmux server hosting all agent sessions runs inside `agentremote.service`'s cgroup — restarting is safe only because the unit has `KillMode=process`; reverting to `mixed`/`control-group` kills every session on restart (happened 2026-10-19/20). **OOM-protected (2026-09-21):** `agentremote.service`, its `openclaw-mistral-proxy.service` dependency, and `cloudflared.service` (user-scope — the tunnel agentremote needs to be externally reachable) all have `ManagedOOMPreference=omit` set via `systemctl set-property`, so `systemd-oomd` will never pick them as kill victims under memory/swap pressure. Drop-ins persisted at `/etc/systemd/system.control/{agentremote,openclaw-mistral-proxy}.service.d/` and `~/.config/systemd/user.control/cloudflared.service.d/` (survive reboot). Note: `agentremote.service` itself already ran in `system.slice`, which isn't in `systemd-oomd`'s monitored tree by default (only `user@1000.service` is) — the `omit` there is defense-in-depth in case that ever changes; `cloudflared.service` genuinely was at risk, since it now runs user-scope under the monitored `user@1000.service`/`app.slice`. **Not covered:** the actual `claude`/`codex`/`gemini` CLI sessions agentremote bridges to (e.g. the AgentRemoteOWA session) — each tmux pane gets its own transient `tmux-spawn-<random-uuid>.scope`, freshly renamed on every restart, so there's no stable unit name to attach a persistent protection rule to; would need an active watcher (e.g. in `monitor.py`) to reapply on each spawn, not yet built.
+- **AgentRemote TTS** (``~/.local/share/agentremote-tts/``): Read-aloud engine for AgentRemote's 🔊 button (added 2026-11-26, used by `codex-mobile/server/tts.js`). Piper TTS binary, voices `en_US-lessac-medium` and `sv_SE-nst-medium` (from Hugging Face `rhasspy/piper-voices`), and a standalone ffmpeg 7.0.2 that encodes the stream to MP3. 248 MB, not in git. Separate copy from the Hultebacka MES `video-tools/` (Piper, en voice, ffmpeg), so deleting either doesn't break the other. Override location with `TTS_DIR` in AgentRemote's environment.
