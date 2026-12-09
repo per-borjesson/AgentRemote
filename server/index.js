@@ -18,7 +18,7 @@ import {
 import { listArchived, addArchived, removeArchived, trackSession, untrackSession, listTracked } from './archived.js';
 import { initTelegram, sendApprovalRequest, sendNotification } from './telegram.js';
 import { getProvider } from './providers.js';
-import { readJsonlConversation, readJsonlHistory, jsonlStamp } from './jsonl.js';
+import { readJsonlConversation, readJsonlHistory, jsonlStamp, readJsonlPreview } from './jsonl.js';
 import { pushPublicKey, pushDeviceSessions, pushToggle, pushedSessions, sendPush } from './push.js';
 import { ttsAvailable, registerTts, streamTts } from './tts.js';
 import { getSettings, saveSection, saveCustom, deleteCustom, saveAiProvider, deleteAiProvider, testTelegram, testEmail, startClaudeLogin, getClaudeStatus, startCodexLogin, getCodexOAuthStatus, readEnvFile } from './settings.js';
@@ -404,6 +404,9 @@ wss.on('connection', (ws, req) => {
       if (msg.type === 'presence') {
         ws._viewing = msg.session || null;
         ws._visible = !!msg.visible;
+        const wasGrid = ws._grid;
+        ws._grid = !!msg.grid && ws._visible;
+        if (ws._grid && !wasGrid) sendPreviews(ws);
       }
     } catch {}
   });
@@ -510,6 +513,48 @@ setInterval(() => {
     sendPush(session.name, session.name, body.length > 180 ? body.slice(0, 177) + '…' : body).catch(() => {});
   }
 }, 5000);
+
+// Grid view (laptop): latest-message preview for every session, only while
+// some browser has the grid on screen. Claude: tail of the transcript (re-read
+// only when its mtime changes); others: last reply parsed from the tmux pane.
+const previewCache = new Map(); // name → { stamp, preview }
+const workdirCache = new Map(); // name → workdir (resolveWorkdir may spawn tmux)
+let lastPreviewsJson = '';
+async function buildPreviews() {
+  const out = {};
+  const sessions = listSessions();
+  await Promise.all(sessions.map(async session => {
+    if (session.provider === 'claude') {
+      if (!workdirCache.has(session.name)) workdirCache.set(session.name, resolveWorkdir(session));
+      const workdir = workdirCache.get(session.name);
+      const stamp = jsonlStamp(workdir);
+      const c = previewCache.get(session.name);
+      if (stamp && c?.stamp === stamp) { out[session.name] = c.preview; return; }
+      const p = readJsonlPreview(workdir);
+      if (p) {
+        const preview = { ...p, text: p.text.slice(-1500), user: p.user?.slice(-300) };
+        previewCache.set(session.name, { stamp, preview });
+        out[session.name] = preview;
+        return;
+      }
+    }
+    const output = await captureOutputAsync(session.name, 200);
+    const replies = getProvider(session.provider).extractResponses(output);
+    const text = replies.at(-1) || output.split('\n').filter(l => l.trim()).slice(-8).join('\n');
+    out[session.name] = { text: text.slice(-1500), ts: null, status: null };
+  }));
+  for (const name of previewCache.keys()) if (!out[name]) { previewCache.delete(name); workdirCache.delete(name); }
+  return out;
+}
+async function sendPreviews(only) {
+  const targets = only ? [only] : [...clients].filter(c => c.readyState === 1 && c._grid);
+  if (!targets.length) return;
+  const json = JSON.stringify({ type: 'previews', previews: await buildPreviews() });
+  if (!only && json === lastPreviewsJson) return;
+  if (!only) lastPreviewsJson = json;
+  for (const c of targets) sendFresh(c, json);
+}
+setInterval(() => { sendPreviews().catch(() => {}); }, 4000);
 
 // Auto-continue after "Connection lost mid-response" (Anthropic-side stream
 // cut). Acts only when the error is seen on two checks ≥20s apart, so the user

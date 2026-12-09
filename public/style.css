@@ -120,6 +120,63 @@ header h1 { font-size: 1.05rem; font-weight: 600; margin: 0; letter-spacing: -.0
 .status-dot.done { background: var(--muted); }
 .status-dot.blocked { background: var(--red); animation: pulse 1.2s infinite; }
 
+/* Grid view (wide screens) */
+#layout-btn { display: none; }
+@media (min-width: 900px) { #layout-btn { display: inline-block; } }
+#session-list.grid { display: block; padding: 1rem; }
+.grid-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: .75rem; }
+.grid-archived .archived-section-title { margin-top: 1.25rem; }
+.grid-archived { display: flex; flex-direction: column; gap: .5rem; }
+.grid-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: .75rem .875rem;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: .5rem;
+  min-width: 0;
+  transition: border-color .15s, background .15s;
+}
+.grid-card:hover { border-color: var(--accent); }
+.grid-card.turn { border-left: 3px solid var(--accent); }
+.grid-card.blocked { border-left: 3px solid var(--red); }
+.gc-head { display: flex; align-items: center; gap: .5rem; min-width: 0; }
+.gc-name { font-weight: 600; font-size: .95rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gc-age { margin-left: auto; font-size: .72rem; color: var(--muted); white-space: nowrap; }
+.gc-badge { font-size: .7rem; padding: .05rem .45rem; border-radius: 999px; white-space: nowrap; }
+.gc-badge:empty { display: none; }
+.gc-badge.turn { background: var(--accent); color: #fff; }
+.gc-badge.blocked { background: var(--red); color: #fff; }
+.gc-badge.busy { color: var(--muted); border: 1px solid var(--border); }
+/* Fixed height, anchored to the bottom: the newest lines show, older ones fade out at the top */
+.gc-preview {
+  height: 9.5rem;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 1.5rem);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 1.5rem);
+}
+.gc-text { font-size: .8rem; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+.gc-you { color: var(--muted); font-style: italic; }
+.gc-muted { color: var(--muted); }
+.gc-input { display: flex; gap: .4rem; cursor: default; }
+.gc-input input {
+  flex: 1;
+  min-width: 0;
+  padding: .45rem .7rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: .85rem;
+}
+.gc-input input:focus { outline: none; border-color: var(--accent); }
+.gc-input button { padding: 0 .75rem; border: none; border-radius: 10px; background: var(--accent); color: #fff; cursor: pointer; }
+
 @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
 
 .empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1rem; color: var(--muted); }

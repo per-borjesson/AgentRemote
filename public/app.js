@@ -30,7 +30,7 @@
   // notifications for a reply you're already looking at.
   function sendPresence() {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify({ type: 'presence', session: _screen === 'session' ? currentSession : null, visible: document.visibilityState === 'visible' }));
+    ws.send(JSON.stringify({ type: 'presence', session: _screen === 'session' ? currentSession : null, visible: document.visibilityState === 'visible', grid: _screen === 'main' && gridOn() }));
   }
   document.addEventListener('visibilitychange', sendPresence);
 
@@ -105,6 +105,10 @@
     if (msg.type === 'connected' || msg.type === 'sessions_update') {
       renderSessionList(msg.sessions, msg.archived);
     }
+    if (msg.type === 'previews') {
+      _previews = msg.previews || {};
+      if (gridOn()) renderGrid();
+    }
     if (msg.type === 'session_created') {
       renderSessionList(msg.sessions || null, msg.archived || null);
     }
@@ -175,6 +179,8 @@
     }
 
     empty.classList.add('hidden');
+    list.classList.toggle('grid', gridOn());
+    if (gridOn()) { renderGrid(); return; }
     const sorted = [..._sessions].sort((a, b) => b.activity - a.activity);
 
     const activeHtml = sorted.map(s => `
@@ -192,7 +198,16 @@
       </div>
     `).join('');
 
-    const archivedHtml = _archived.length ? `
+    list.innerHTML = activeHtml + archivedHtml();
+
+    list.querySelectorAll('.session-card:not(.archived)').forEach(card => {
+      card.addEventListener('click', () => openSession(card.dataset.name));
+    });
+    bindArchived(list);
+  }
+
+  function archivedHtml() {
+    return _archived.length ? `
       <div class="archived-section-title">Archived</div>
       ${_archived.map(a => `
         <div class="session-card archived">
@@ -211,12 +226,9 @@
         </div>
       `).join('')}
     ` : '';
+  }
 
-    list.innerHTML = activeHtml + archivedHtml;
-
-    list.querySelectorAll('.session-card:not(.archived)').forEach(card => {
-      card.addEventListener('click', () => openSession(card.dataset.name));
-    });
+  function bindArchived(list) {
     list.querySelectorAll('.archived-resume-btn').forEach(btn => {
       btn.addEventListener('click', async (e) => {
         e.stopPropagation();
@@ -244,6 +256,105 @@
         });
       });
     });
+  }
+
+  // --- Grid view (wide screens): every session as a card with its latest
+  // message and a reply box. Cards are kept and patched in place (never
+  // re-rendered wholesale) so typing in a card survives the 2s list updates.
+  const LAYOUT_KEY = 'sessionLayout';
+  const wideMq = window.matchMedia('(min-width: 900px)');
+  let _previews = {};
+  function layoutPref() { try { return localStorage.getItem(LAYOUT_KEY) || 'grid'; } catch { return 'grid'; } }
+  function gridOn() { return wideMq.matches && layoutPref() === 'grid'; }
+  function updateLayoutBtn() {
+    const btn = document.getElementById('layout-btn');
+    btn.textContent = gridOn() ? '☰' : '▦';
+    btn.title = gridOn() ? 'Show as list' : 'Show as grid';
+  }
+  function relayout() { updateLayoutBtn(); renderSessionList(); sendPresence(); }
+  document.getElementById('layout-btn').addEventListener('click', () => {
+    try { localStorage.setItem(LAYOUT_KEY, gridOn() ? 'list' : 'grid'); } catch {}
+    relayout();
+  });
+  wideMq.addEventListener('change', relayout);
+  updateLayoutBtn();
+
+  // Last few lines of the reply as plain text (code fences dropped, markdown
+  // markers stripped) — the card is a glance, the session view has the rest.
+  function previewText(text) {
+    return text.replace(/```[^\n]*\n?/g, '').replace(/\*\*|__|`/g, '').replace(/^#+\s*/gm, '')
+      .split('\n').filter((l, i, a) => l.trim() || (i && a[i - 1].trim())).slice(-8).join('\n').trim();
+  }
+
+  function newGridCard(name) {
+    const card = document.createElement('div');
+    card.className = 'grid-card';
+    card.dataset.name = name;
+    card.innerHTML = `
+      <div class="gc-head"><span class="status-dot"></span><span class="gc-name"></span><span class="provider-badge"></span><span class="gc-badge"></span><span class="gc-age"></span></div>
+      <div class="gc-preview"><div class="gc-text"></div></div>
+      <form class="gc-input"><input type="text" placeholder="Reply…" autocomplete="off"><button type="submit" title="Send">➤</button></form>`;
+    card.querySelector('.gc-name').textContent = name;
+    card.addEventListener('click', e => { if (!e.target.closest('.gc-input')) openSession(name); });
+    card.querySelector('.gc-input').addEventListener('submit', async e => {
+      e.preventDefault();
+      const input = card.querySelector('input');
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = '';
+      card._sent = { text, key: card._key }; // shown until the preview moves on
+      patchGridCard(card, _sessions.find(s => s.name === name));
+      const ok = await api('POST', `/api/sessions/${encodeURIComponent(name)}/input`, { text, enter: true });
+      if (!ok) { input.value = text; card._sent = null; patchGridCard(card, _sessions.find(s => s.name === name)); }
+    });
+    return card;
+  }
+
+  function patchGridCard(card, s) {
+    if (!s) return;
+    const p = _previews[s.name];
+    const key = p ? `${p.ts}|${p.status}|${p.text}|${p.user || ''}` : '';
+    if (card._sent && card._sent.key !== key) card._sent = null;
+    card._key = key;
+    const dot = card.querySelector('.status-dot');
+    dot.className = `status-dot ${s.dialog ? 'blocked' : s.status}`;
+    card.querySelector('.provider-badge').textContent = providerIcon(s.provider);
+    card.querySelector('.gc-age').textContent = timeAgo((p?.ts && Date.parse(p.ts)) || s.activity);
+    const badge = card.querySelector('.gc-badge');
+    const status = card._sent ? 'thinking' : p?.status;
+    const [label, cls] = s.dialog ? ['needs an answer', 'blocked']
+      : status === 'waiting' ? ['your turn', 'turn']
+      : status === 'working' || status === 'thinking' ? ['working…', 'busy'] : ['', ''];
+    badge.textContent = label;
+    badge.className = `gc-badge ${cls}`;
+    card.classList.toggle('turn', cls === 'turn');
+    card.classList.toggle('blocked', cls === 'blocked');
+    const user = card._sent?.text ?? p?.user;
+    const html = user != null
+      ? `<span class="gc-you">You: ${esc(user)}</span>`
+      : p ? esc(previewText(p.text)) || '<span class="gc-muted">—</span>' : '<span class="gc-muted">…</span>';
+    const textEl = card.querySelector('.gc-text');
+    if (textEl._html !== html) { textEl._html = html; textEl.innerHTML = html; }
+  }
+
+  function renderGrid() {
+    const list = document.getElementById('session-list');
+    let cards = list.querySelector(':scope > .grid-cards');
+    if (!cards) {
+      list.innerHTML = '<div class="grid-cards"></div><div class="grid-archived"></div>';
+      cards = list.querySelector('.grid-cards');
+    }
+    // Stable name order: cards don't jump around while you're typing in one
+    const sorted = [..._sessions].sort((a, b) => a.name.localeCompare(b.name));
+    const byName = new Map([...cards.children].map(c => [c.dataset.name, c]));
+    for (const [name, card] of byName) if (!sorted.some(s => s.name === name)) { card.remove(); byName.delete(name); }
+    for (const s of sorted) if (!byName.has(s.name)) byName.set(s.name, newGridCard(s.name));
+    const order = sorted.map(s => byName.get(s.name));
+    if (order.some((c, i) => cards.children[i] !== c)) order.forEach(c => cards.appendChild(c));
+    for (const s of sorted) patchGridCard(byName.get(s.name), s);
+    const arch = list.querySelector('.grid-archived');
+    const ah = archivedHtml();
+    if (arch._html !== ah) { arch._html = ah; arch.innerHTML = ah; bindArchived(arch); }
   }
 
   async function refreshSessions() {

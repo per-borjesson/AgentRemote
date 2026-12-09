@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, statSync, openSync, readSync, closeSync } from 'fs';
+import { existsSync, readdirSync, statSync, fstatSync, openSync, readSync, closeSync } from 'fs';
 import { join } from 'path';
 
 function projectDir(workdir) {
@@ -216,4 +216,37 @@ export function readJsonlHistory(workdir, { before, limit = 50 } = {}) {
   const end = Math.min(Math.max(before, 0), conv.length);
   const start = Math.max(0, end - limit);
   return { conv: conv.slice(start, end), hasMore: start > 0 };
+}
+
+// Grid preview: the latest assistant text + status, from the last bytes of the
+// transcript only (no full parse, nothing kept in memory). The window doubles
+// up to 4 MB when the tail is all tool calls.
+export function readJsonlPreview(workdir) {
+  const dir = projectDir(workdir);
+  const file = dir && activeJsonl(dir);
+  if (!file) return null;
+  let fd;
+  try { fd = openSync(file, 'r'); } catch { return null; }
+  try {
+    const size = fstatSync(fd).size;
+    let status = null;
+    for (let win = 256 * 1024; ; win *= 4) {
+      const start = Math.max(0, size - win);
+      const buf = Buffer.alloc(size - start);
+      readSync(fd, buf, 0, buf.length, start);
+      const lines = buf.toString('utf8').split('\n');
+      if (start > 0) lines.shift(); // partial first line
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (!lines[i].trim()) continue;
+        const st = newState();
+        parseLine(st, lines[i]);
+        if (!st.lastRole) continue;
+        const m = st.msgMap.get(st.order[0]);
+        if (!status) status = summarize(st).status;
+        if (m.role === 'user') return { text: '', user: m.text, ts: m.ts, status };
+        if (m.text) return { text: m.text, ts: m.ts, status };
+      }
+      if (start === 0 || win >= 4 * 1024 * 1024) return { text: '', ts: null, status: status || 'idle' };
+    }
+  } catch { return null; } finally { closeSync(fd); }
 }
