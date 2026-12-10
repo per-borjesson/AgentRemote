@@ -11,6 +11,7 @@
   --green: #4e9e72;
   --red: #c45c5c;
   --orange: #c98a3a;
+  --blue: #5b9bd5;
   --radius: 14px;
   --safe-bottom: env(safe-area-inset-bottom, 0px);
 }
@@ -139,17 +140,27 @@ header h1 { font-size: 1.05rem; font-weight: 600; margin: 0; letter-spacing: -.0
   min-width: 0;
   transition: border-color .15s, background .15s;
 }
-.grid-card:hover { border-color: var(--accent); }
-.grid-card.turn { border-left: 3px solid var(--accent); }
-.grid-card.blocked { border-left: 3px solid var(--red); }
+.grid-card:hover { border-color: var(--muted); }
+.grid-card:focus-within { outline: 2px solid var(--text); outline-offset: 2px; }
+/* States: new reply (loud) · needs an answer (red) · working (blue, pulsing) · read (dimmed) */
+.grid-card[data-state="new"] { border: 2px solid var(--accent); background: color-mix(in srgb, var(--accent) 9%, var(--surface)); }
+.grid-card[data-state="new"] .gc-name { color: var(--accent); }
+.grid-card[data-state="blocked"] { border: 2px solid var(--red); background: color-mix(in srgb, var(--red) 9%, var(--surface)); }
+.grid-card[data-state="busy"] { border-color: color-mix(in srgb, var(--blue) 55%, var(--border)); }
+.grid-card[data-state="read"] .gc-preview, .grid-card[data-state="read"] .gc-head { opacity: .55; }
 .gc-head { display: flex; align-items: center; gap: .5rem; min-width: 0; }
 .gc-name { font-weight: 600; font-size: .95rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .gc-age { margin-left: auto; font-size: .72rem; color: var(--muted); white-space: nowrap; }
 .gc-badge { font-size: .7rem; padding: .05rem .45rem; border-radius: 999px; white-space: nowrap; }
 .gc-badge:empty { display: none; }
-.gc-badge.turn { background: var(--accent); color: #fff; }
-.gc-badge.blocked { background: var(--red); color: #fff; }
-.gc-badge.busy { color: var(--muted); border: 1px solid var(--border); }
+.gc-badge.new { background: var(--accent); color: #fff; font-weight: 600; }
+.gc-badge.blocked { background: var(--red); color: #fff; font-weight: 600; }
+.gc-badge.busy { color: var(--blue); border: 1px solid var(--blue); animation: pulse 1.6s infinite; }
+.gc-badge.read { color: var(--muted); border: 1px solid var(--border); }
+.gc-badge.read::before { content: '✓ '; }
+.gc-mark { display: none; font-size: .7rem; padding: .05rem .5rem; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2); color: var(--muted); cursor: pointer; white-space: nowrap; }
+.gc-mark:hover { color: var(--text); border-color: var(--muted); }
+.grid-card[data-state="new"] .gc-mark { display: inline-block; }
 /* Fixed height, anchored to the bottom: the newest lines show, older ones fade out at the top */
 .gc-preview {
   height: 9.5rem;

@@ -4,7 +4,7 @@ import { WebSocketServer } from 'ws';
 import { createServer } from 'http';
 import { fileURLToPath } from 'url';
 import { dirname, join, basename, resolve } from 'path';
-import { existsSync, readdirSync, statSync, mkdirSync, readFileSync } from 'fs';
+import { existsSync, readdirSync, statSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { execSync } from 'child_process';
 import multer from 'multer';
 import {
@@ -133,8 +133,16 @@ app.get('/api/sessions/:name/jsonl/history', (req, res) => {
 app.post('/api/sessions/:name/input', (req, res) => {
   const { text, enter } = req.body;
   addUserMessage(req.params.name, text);
+  markSeen(req.params.name, Date.now());
   broadcast({ type: 'user_input', session: req.params.name, text: (text || '').trim() });
   sendKeys(req.params.name, text, enter !== false);
+  res.json({ ok: true });
+});
+
+// Grid "mark as read" button
+app.post('/api/sessions/:name/seen', (req, res) => {
+  markSeen(req.params.name, Date.now());
+  sendPreviews().catch(() => {});
   res.json({ ok: true });
 });
 
@@ -487,6 +495,20 @@ function checkDialog(session, output) {
 }
 
 // True when a browser has this session open and on screen (client sends 'presence').
+// "Read by me": per session, the time of the latest reply the user has seen —
+// set while a browser shows the session (2s loop) or when they reply. Shared by
+// all devices; persisted so a restart doesn't mark everything unread.
+const SEEN_FILE = new URL('./seen.json', import.meta.url);
+const seenAt = new Map(Object.entries((() => { try { return JSON.parse(readFileSync(SEEN_FILE, 'utf8')); } catch { return {}; } })()));
+let seenSaveTimer = null;
+function markSeen(name, ts) {
+  const t = typeof ts === 'number' ? ts : Date.parse(ts);
+  if (!t || (seenAt.get(name) || 0) >= t) return;
+  seenAt.set(name, t);
+  clearTimeout(seenSaveTimer);
+  seenSaveTimer = setTimeout(() => { try { writeFileSync(SEEN_FILE, JSON.stringify(Object.fromEntries(seenAt))); } catch {} }, 2000);
+}
+
 function isBeingViewed(name) {
   return [...clients].some(c => c.readyState === 1 && c._visible && c._viewing === name);
 }
@@ -544,6 +566,10 @@ async function buildPreviews() {
     out[session.name] = { text: text.slice(-1500), ts: null, status: null };
   }));
   for (const name of previewCache.keys()) if (!out[name]) { previewCache.delete(name); workdirCache.delete(name); }
+  for (const name in out) {
+    if (!seenAt.has(name) && out[name].ts) markSeen(name, out[name].ts); // first sight: count what's there as read
+    out[name] = { ...out[name], seen: seenAt.get(name) || 0 };
+  }
   return out;
 }
 async function sendPreviews(only) {
@@ -612,6 +638,7 @@ setInterval(async () => {
     const conversation = mergeConversation(session.name, incoming, prov);
     const questionnaire = parseQuestionnaire(output);
     const jsonl = session.provider === 'claude' ? readJsonlConversation(resolveWorkdir(session)) : null;
+    if (jsonl && isBeingViewed(session.name)) markSeen(session.name, jsonl.conv.at(-1)?.ts);
     for (const client of clients) {
       if (client.readyState === 1 && client._watchSession === session.name) {
         sendFresh(client, JSON.stringify({ type: 'output', session: session.name, output, conversation, questionnaire: questionnaire || null, jsonl }));

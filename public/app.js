@@ -24,6 +24,7 @@
     if (screens[name]) screens[name].classList.remove('hidden');
     _screen = name;
     sendPresence();
+    if (name === 'main') restoreGridFocus();
   }
 
   // Tells the server which session is on screen, so it skips push
@@ -291,16 +292,21 @@
     card.className = 'grid-card';
     card.dataset.name = name;
     card.innerHTML = `
-      <div class="gc-head"><span class="status-dot"></span><span class="gc-name"></span><span class="provider-badge"></span><span class="gc-badge"></span><span class="gc-age"></span></div>
+      <div class="gc-head"><span class="status-dot"></span><span class="gc-name"></span><span class="provider-badge"></span><span class="gc-badge"></span><button type="button" class="gc-mark" title="Mark as read">✓ Mark read</button><span class="gc-age"></span></div>
       <div class="gc-preview"><div class="gc-text"></div></div>
       <form class="gc-input"><input type="text" placeholder="Reply…" autocomplete="off"><button type="submit" title="Send">➤</button></form>`;
     card.querySelector('.gc-name').textContent = name;
-    card.addEventListener('click', e => { if (!e.target.closest('.gc-input')) openSession(name); });
+    card.addEventListener('click', e => { if (!e.target.closest('.gc-input, .gc-mark')) openSession(name); });
+    card.querySelector('.gc-mark').addEventListener('click', () => {
+      if (_previews[name]) _previews[name] = { ..._previews[name], seen: Date.now() }; // optimistic
+      renderGrid();
+      api('POST', `/api/sessions/${encodeURIComponent(name)}/seen`);
+    });
     card.querySelector('.gc-input').addEventListener('submit', async e => {
       e.preventDefault();
       const input = card.querySelector('input');
       const text = input.value.trim();
-      if (!text) return;
+      if (!text) { openSession(name); return; } // Enter on an empty reply box opens the session
       input.value = '';
       card._sent = { text, key: card._key }; // shown until the preview moves on
       patchGridCard(card, _sessions.find(s => s.name === name));
@@ -322,13 +328,15 @@
     card.querySelector('.gc-age').textContent = timeAgo((p?.ts && Date.parse(p.ts)) || s.activity);
     const badge = card.querySelector('.gc-badge');
     const status = card._sent ? 'thinking' : p?.status;
+    // waiting = Claude finished; unread until some device showed the session
+    // (or you replied) after that reply — the server tracks it as `seen`
+    const unread = p?.ts && Date.parse(p.ts) > (p.seen || 0);
     const [label, cls] = s.dialog ? ['needs an answer', 'blocked']
-      : status === 'waiting' ? ['your turn', 'turn']
+      : status === 'waiting' ? (unread ? ['new reply', 'new'] : ['read', 'read'])
       : status === 'working' || status === 'thinking' ? ['working…', 'busy'] : ['', ''];
     badge.textContent = label;
     badge.className = `gc-badge ${cls}`;
-    card.classList.toggle('turn', cls === 'turn');
-    card.classList.toggle('blocked', cls === 'blocked');
+    card.dataset.state = cls;
     const user = card._sent?.text ?? p?.user;
     const html = user != null
       ? `<span class="gc-you">You: ${esc(user)}</span>`
@@ -344,18 +352,65 @@
       list.innerHTML = '<div class="grid-cards"></div><div class="grid-archived"></div>';
       cards = list.querySelector('.grid-cards');
     }
-    // Stable name order: cards don't jump around while you're typing in one
-    const sorted = [..._sessions].sort((a, b) => a.name.localeCompare(b.name));
     const byName = new Map([...cards.children].map(c => [c.dataset.name, c]));
-    for (const [name, card] of byName) if (!sorted.some(s => s.name === name)) { card.remove(); byName.delete(name); }
-    for (const s of sorted) if (!byName.has(s.name)) byName.set(s.name, newGridCard(s.name));
-    const order = sorted.map(s => byName.get(s.name));
-    if (order.some((c, i) => cards.children[i] !== c)) order.forEach(c => cards.appendChild(c));
-    for (const s of sorted) patchGridCard(byName.get(s.name), s);
+    for (const [name, card] of byName) if (!_sessions.some(s => s.name === name)) { card.remove(); byName.delete(name); }
+    for (const s of _sessions) {
+      if (!byName.has(s.name)) byName.set(s.name, newGridCard(s.name));
+      patchGridCard(byName.get(s.name), s);
+    }
+    // Needs you first (question, new reply), then working, then read; by name within a group
+    const rank = c => ({ blocked: 0, new: 1, busy: 2, read: 3 })[c.dataset.state] ?? 4;
+    const order = [...byName.values()].sort((a, b) => rank(a) - rank(b) || a.dataset.name.localeCompare(b.dataset.name));
+    if (order.some((c, i) => cards.children[i] !== c)) {
+      // Moving a node drops its focus — put the cursor back where it was
+      const active = document.activeElement;
+      const keep = active?.matches?.('.gc-input input') && [active, active.selectionStart, active.selectionEnd];
+      order.forEach(c => cards.appendChild(c));
+      if (keep && document.activeElement !== keep[0]) { keep[0].focus({ preventScroll: true }); keep[0].setSelectionRange(keep[1], keep[2]); }
+    }
     const arch = list.querySelector('.grid-archived');
     const ah = archivedHtml();
     if (arch._html !== ah) { arch._html = ah; arch.innerHTML = ah; bindArchived(arch); }
   }
+
+  // Keyboard: arrows move between cards (focus lands in the card's reply box,
+  // so you can type straight away). Up/Down always move; Left/Right only while
+  // the box is empty. Enter on an empty box opens the session, Esc leaves the box.
+  let _gridLast = null;
+  function gridCards() { return [...document.querySelectorAll('#session-list .grid-cards .grid-card')]; }
+  function focusGridCard(card) {
+    if (!card) return;
+    _gridLast = card.dataset.name;
+    card.querySelector('.gc-input input').focus({ preventScroll: true });
+    card.scrollIntoView({ block: 'nearest' });
+  }
+  function restoreGridFocus() {
+    if (!gridOn() || !_gridLast) return;
+    setTimeout(() => focusGridCard(gridCards().find(c => c.dataset.name === _gridLast)), 50);
+  }
+  document.addEventListener('focusin', e => {
+    const card = e.target.closest?.('.grid-card');
+    if (card) _gridLast = card.dataset.name;
+  });
+  document.addEventListener('keydown', e => {
+    if (_screen !== 'main' || !gridOn() || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape'].includes(e.key)) return;
+    const inCard = e.target.closest?.('.gc-input');
+    if (!inCard && e.target.matches?.('input, textarea, select, [contenteditable]')) return; // other forms/modals
+    if (e.key === 'Escape') { if (inCard) e.target.blur(); return; }
+    if (inCard && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && e.target.value) return;
+    const cards = gridCards();
+    if (!cards.length) return;
+    e.preventDefault();
+    const cur = cards.indexOf(e.target.closest?.('.grid-card'));
+    if (cur === -1) {
+      focusGridCard(cards.find(c => c.dataset.name === _gridLast) || cards.find(c => c.dataset.state === 'new') || cards[0]);
+      return;
+    }
+    const cols = getComputedStyle(cards[0].parentElement).gridTemplateColumns.split(' ').length || 1;
+    const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -cols, ArrowDown: cols }[e.key];
+    focusGridCard(cards[cur + step]);
+  });
 
   async function refreshSessions() {
     const [sessions, archived] = await Promise.all([
