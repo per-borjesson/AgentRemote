@@ -1,6 +1,6 @@
 # AgentRemote (codex-mobile)
 
-Mobile-first PWA chat UI served at **agents.industryprojects.se** (port 3002, `agentremote.service`). It bridges AI CLI sessions (Claude, Codex, Gemini) running in tmux on this VM to the browser and to a Telegram bot. Claude sessions working on this project start in `~/agents/AgentRemoteOWA/`, whose CLAUDE.md imports this file.
+Mobile-first PWA chat UI served at **agents.industryprojects.se** (port 3002, `agentremote.service`). It bridges AI CLI sessions (Claude, Codex, Gemini) running in tmux on this VM to the browser and to a Telegram bot. Claude sessions working on this project start in `~/agents/AgentRemoteOWA/`, whose CLAUDE.md is a symlink to this file (not an `@` import: that triggers an approval dialog on session start, which swallows the next message typed in AgentRemote). **Source is here — `cd /home/myuser/codex-mobile` before editing.**
 
 ## Commands
 
@@ -114,6 +114,7 @@ Navigation uses the History API so the Android back button works within the app.
 - **Push notifications (🔔 / 🔕 in the session header)** — per device and session; the server checks subscribed Claude transcripts every 5s and pushes when the last message is a new assistant `end_turn` (also on dialogs). Skipped while a browser has that session open and visible (`presence` WS message). `sw.js` shows the notification; tapping opens `/?session=<name>`
 - **Images & uploads** — 📎, paste (clipboard screenshot/file) or drag-and-drop upload to `<workdir>/uploads/` (pasted `image.png` renamed `paste_<timestamp>`); image paths under home and `/api/file` image links in any message get thumbnails (`imageStrip`), served via `/api/file?inline=1` (raster only); tapping opens the in-page viewer (`#lightbox`: prev/next over the view's thumbnails, swipe, back button closes)
 - **Grid view (laptop, ≥900px; ▦/☰ toggle, remembered per browser)** — every session as a card: latest message (last ~8 lines), status badge, reply box. Server sends `previews` every 4s only while a browser reports `grid: true` in its `presence` message; Claude previews come from the last 256 KB of the transcript (`readJsonlPreview`, nothing cached), others from the tmux pane. Cards are patched in place, not re-rendered, so a half-typed reply survives updates
+- **Markdown tables** (`isMdTable` / `mdTable` in `renderMarkdown`) — real tables, sideways scroll when too wide; under 700px each row becomes a card of "header: value" lines (cells carry `data-label`)
 - **Cache-busting** — `/` rewrites `?v=` on js/css to file mtime (Cloudflare caches static files 4h)
 - **WebSocket** — one socket per client; server drops frames to lagging clients (>512KB buffered) so stale frames can't overwrite the UI
 

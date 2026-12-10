@@ -291,6 +291,21 @@ header h1 { font-size: 1.05rem; font-weight: 600; margin: 0; letter-spacing: -.0
 .md-ai strong { font-weight: 600; }
 .md-ai em { font-style: italic; color: var(--muted); }
 .md-ai h4, .md-ai h5 { font-size: .9rem; font-weight: 600; margin: .75rem 0 .25rem; color: var(--text); letter-spacing: -.01em; }
+/* Markdown tables: scroll sideways when too wide; on phones each row becomes a card */
+.md-table-wrap { overflow-x: auto; margin: .4rem 0 .7rem; max-width: 100%; }
+.md-table { border-collapse: collapse; font-size: .85rem; line-height: 1.45; }
+.md-table th, .md-table td { border: 1px solid var(--border); padding: .35rem .6rem; text-align: left; vertical-align: top; }
+.md-table th { background: var(--surface-2); font-weight: 600; white-space: nowrap; }
+.md-table tbody tr:nth-child(even) td { background: rgba(255,255,255,.025); }
+@media (max-width: 700px) {
+  .md-table, .md-table tbody, .md-table tr, .md-table td { display: block; width: 100%; }
+  .md-table thead { display: none; }
+  .md-table tr { border: 1px solid var(--border); border-radius: 10px; padding: .4rem .6rem; margin-bottom: .5rem; background: var(--surface); }
+  .md-table td, .md-table tbody tr:nth-child(even) td { border: none; padding: .15rem 0; background: none; text-align: left !important; }
+  .md-table td::before { content: attr(data-label); display: block; font-size: .7rem; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+  .md-table td:first-child { font-weight: 600; }
+  .md-table td:first-child::before { display: none; }
+}
 .md-ai .md-list { margin: .25rem 0 .6rem 1.25rem; padding: 0; }
 .md-ai .md-list li { font-size: .92rem; line-height: 1.65; margin-bottom: .2rem; }
 .md-ai code { font-family: 'SF Mono', 'Fira Code', monospace; font-size: .8em; background: var(--surface-2); padding: .1em .35em; border-radius: 4px; }

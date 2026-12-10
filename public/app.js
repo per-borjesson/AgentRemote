@@ -486,10 +486,12 @@
         }
         return `<div class="code-block-wrap"><button class="copy-btn" title="Copy">⎘</button><pre class="code-block"><code>${esc(inner)}</code></pre></div>`;
       }
-      // Process prose: split into paragraphs, then handle block-level elements
-      return part.split(/\n\n+/).map(para => {
+      // Process prose: split into paragraphs, then handle block-level elements.
+      // Table rows get blank lines around them so a table is its own paragraph.
+      return part.replace(/((?:^[ \t]*\|.*\|[ \t]*$\n?)+)/gm, '\n\n$1\n\n').split(/\n\n+/).map(para => {
         const lines = para.split('\n').filter(l => l.trim());
         if (!lines.length) return '';
+        if (isMdTable(lines)) return mdTable(lines);
         // Heading
         const hm = lines[0].match(/^(#{1,3})\s+(.+)/);
         if (hm && lines.length === 1) {
@@ -509,6 +511,24 @@
       }).join('');
     }).join('');
     return html + imageStrip(text);
+  }
+
+  // Markdown table: header row, |---|---| separator, body rows. Each cell
+  // carries its header as data-label, so narrow screens can show every row
+  // as a card of "header: value" lines (CSS) instead of a squeezed grid.
+  const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+  function isMdTable(lines) {
+    return lines.length >= 2 && lines.every(l => l.trim().startsWith('|')) && TABLE_SEP_RE.test(lines[1]);
+  }
+  function mdCells(line) {
+    return line.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map(c => c.trim().replace(/\\\|/g, '|'));
+  }
+  function mdTable(lines) {
+    const head = mdCells(lines[0]);
+    const align = mdCells(lines[1]).map(c => c.endsWith(':') ? (c.startsWith(':') ? 'center' : 'right') : '');
+    const td = (c, i, tag) => `<${tag}${align[i] ? ` style="text-align:${align[i]}"` : ''}${tag === 'td' ? ` data-label="${esc(head[i] ?? '')}"` : ''}>${inlineMarkdown(c)}</${tag}>`;
+    const rows = lines.slice(2).map(l => `<tr>${mdCells(l).map((c, i) => td(c, i, 'td')).join('')}</tr>`).join('');
+    return `<div class="md-table-wrap"><table class="md-table"><thead><tr>${head.map((c, i) => td(c, i, 'th')).join('')}</tr></thead><tbody>${rows}</tbody></table></div>`;
   }
 
   // Thumbnails for images a message mentions: absolute/~ paths under home
@@ -984,7 +1004,13 @@
       renderJsonlView(optimistic);
     }
 
-    await api('POST', `/api/sessions/${currentSession}/input`, { text, enter: true });
+    const ok = await api('POST', `/api/sessions/${currentSession}/input`, { text, enter: true });
+    if (!ok) {
+      // Don't lose the message (server restarting, network drop): put it back
+      if (!input.value) input.value = text;
+      input.dispatchEvent(new Event('input'));
+      alert('Message not sent — the server could not be reached. Your text is back in the box; try again.');
+    }
   }
 
   // --- Key bar: raw keystrokes straight to the tmux pane ---
